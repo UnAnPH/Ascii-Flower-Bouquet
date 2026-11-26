@@ -9,7 +9,7 @@ FPS = 24
 SPIN_SPEED = 0.6
 TILT = 0.30
 CAM_DIST = 4.0
-MESSAGE = "for you ♥"
+MESSAGE = "for you Mia"
 NUM_HEARTS = 18
 
 WHITE = [244, 248, 251, 254, 255, 231]
@@ -322,7 +322,7 @@ def render(scene, t, cols, rows, hearts):
         if start + i < cols:
             chars[mrow][start + i] = ch
             colors[mrow][start + i] = MSG_COLORS[(i + shift) % len(MSG_COLORS)]
-    hint = "@alishsharma on tiktok!"
+    hint = ""
     hstart = max(0, (cols - len(hint)) // 2)
     for i, ch in enumerate(hint):
         if hstart + i < cols:
