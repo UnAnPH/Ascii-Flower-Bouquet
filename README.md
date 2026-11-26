@@ -13,8 +13,8 @@ Saw it on TikTok? This is the code.
 You just need Python 3. No packages to install.
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/bouquet3d.git
-cd bouquet3d
+git clone https://github.com/UnAnPH/Ascii-Flower-Bouquet.git
+cd Ascii-Flower-Bouquet
 python3 bouquet3d.py
 ```
 
