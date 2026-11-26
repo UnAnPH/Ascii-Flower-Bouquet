@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Ascii Tulip Bouquet</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #screen {
+      margin: 0;
+      padding: 0;
+      color: #fff;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      font-size: clamp(8px, 1.5vmin, 14px);
+      line-height: 1.15;
+      letter-spacing: 0;
+      white-space: pre;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #probe {
+      position: absolute;
+      visibility: hidden;
+      pointer-events: none;
+      white-space: pre;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      font-size: clamp(8px, 1.5vmin, 14px);
+      line-height: 1.15;
+      letter-spacing: 0;
+    }
+  </style>
+</head>
+<body>
+  <pre id="screen" aria-label="Spinning 3D ASCII tulip bouquet"></pre>
+  <span id="probe" aria-hidden="true">MMMMMMMMMM</span>
+  <script>
+    (() => {
+      const FPS = 24;
+      const SPIN_SPEED = 0.6;
+      const TILT = 0.30;
+      const CAM_DIST = 4.0;
+      const params = new URLSearchParams(window.location.search);
+      const MESSAGE = params.get("msg") ?? "for you Mia";
+      const NUM_HEARTS = 18;
+
+      const WHITE = [244, 248, 251, 254, 255, 231];
+      const PINK = [125, 162, 168, 205, 211, 218, 225];
+      const RED = [52, 88, 124, 160, 196, 203];
+      const PURPLE = [54, 91, 97, 134, 140, 183];
+      const YELLOW = [136, 178, 214, 220, 226, 229];
+      const ORANGE = [130, 166, 202, 208, 214, 216];
+      const GREENS = [22, 28, 28, 34, 35, 71, 77, 114];
+      const PAPER = [101, 144, 187, 223, 230, 231];
+      const RIBBON = [88, 125, 161, 197, 204, 211];
+      const HEART_COLORS = [161, 197, 204, 205, 211, 218];
+      const MSG_COLORS = [161, 168, 205, 211, 218, 225, 218, 211, 205, 168];
+
+      const SHADE = ".:-=+*%@";
+      const PETAL_SHADE = "+*#%";
+      const PIVOT_Y = 0.2;
+
+      const _L = [-0.45, 0.6, 0.66];
+      const _n = Math.sqrt(_L[0] * _L[0] + _L[1] * _L[1] + _L[2] * _L[2]);
+      const LX = _L[0] / _n;
+      const LY = _L[1] / _n;
+      const LZ = _L[2] / _n;
+
+      const TULIP_COLORS = [RED, PINK, YELLOW, PURPLE, ORANGE, WHITE];
+
+      // Build xterm-256 palette hex strings
+      const PALETTE_HEX = new Array(256);
+      (() => {
+        const base16 = [
+          "#000000", "#800000", "#008000", "#808000",
+          "#000080", "#800080", "#008080", "#c0c0c0",
+          "#808080", "#ff0000", "#00ff00", "#ffff00",
+          "#0000ff", "#ff00ff", "#00ffff", "#ffffff",
+        ];
+        for (let i = 0; i < 16; i++) {
+          PALETTE_HEX[i] = base16[i];
+        }
+        const levels = [0, 95, 135, 175, 215, 255];
+        const toHex = (v) => v.toString(16).padStart(2, "0");
+        for (let i = 16; i < 232; i++) {
+          const idx = i - 16;
+          const r = levels[Math.floor(idx / 36) % 6];
+          const g = levels[Math.floor(idx / 6) % 6];
+          const b = levels[idx % 6];
+          PALETTE_HEX[i] = `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+        }
+        for (let i = 232; i < 256; i++) {
+          const v = 8 + (i - 232) * 10;
+          const h = toHex(v);
+          PALETTE_HEX[i] = `#${h}${h}${h}`;
+        }
+      })();
+
+      // Deterministic PRNG (Mulberry32)
+      function createRng(seed) {
+        let a = seed >>> 0;
+        const next = () => {
+          a |= 0;
+          a = (a + 0x6d2b79f5) | 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+        return {
+          random: next,
+          uniform: (lo, hi) => lo + (hi - lo) * next(),
+        };
+      }
+
+      function norm(v) {
+        const m = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) || 1.0;
+        return [v[0] / m, v[1] / m, v[2] / m];
+      }
+
+      function cross(a, b) {
+        return [
+          a[1] * b[2] - a[2] * b[1],
+          a[2] * b[0] - a[0] * b[2],
+          a[0] * b[1] - a[1] * b[0],
+        ];
+      }
+
+      function add(p, d, k) {
+        return [p[0] + d[0] * k, p[1] + d[1] * k, p[2] + d[2] * k];
+      }
+
+      function buildScene() {
+        const rnd = createRng(21);
+        const pts = [];
+        const neck = [0.0, -0.12, 0.0];
+
+        const C = [0.0, 0.12, 0.0];
+        const D = 0.64;
+        const N = 12;
+        const golden = Math.PI * (3 - Math.sqrt(5));
+        const heads = [];
+        for (let i = 0; i < N; i++) {
+          const el = (88 - 60 * Math.sqrt(i / (N - 1))) * (Math.PI / 180);
+          const az = i * golden;
+          const d = [
+            Math.cos(el) * Math.cos(az),
+            Math.sin(el),
+            Math.cos(el) * Math.sin(az),
+          ];
+          const pos = add(C, d, D * rnd.uniform(0.92, 1.05));
+          heads.push([pos, norm(d)]);
+        }
+
+        const flowers = [];
+        for (let idx = 0; idx < heads.length; idx++) {
+          const [pos, axis] = heads[idx];
+          const base = add(pos, axis, -0.03);
+          for (let j = 0; j < 70; j++) {
+            const t = j / 69;
+            const p = [
+              base[0] + (neck[0] - base[0]) * t,
+              base[1] + (neck[1] - base[1]) * t,
+              base[2] + (neck[2] - base[2]) * t,
+            ];
+            pts.push([p[0], p[1], p[2], axis[0], 0.0, axis[2], GREENS, -0.15, true, null]);
+          }
+
+          flowers.push([
+            pos,
+            TULIP_COLORS[idx % TULIP_COLORS.length],
+            rnd.uniform(0.12, 0.145),
+          ]);
+        }
+
+        for (let i = 0; i < 8; i++) {
+          const a = ((i + 0.4) / 8) * 2 * Math.PI;
+          const c = Math.cos(a);
+          const s = Math.sin(a);
+          const base = [0.26 * c, 0.30, 0.26 * s];
+          const d = norm([c, 0.15, s]);
+          const side = [-s, 0.0, c];
+          const n = norm(cross(side, d));
+          const L = 0.30;
+          const W = 0.07;
+          for (let ti = 0; ti < 32; ti++) {
+            const t = ti / 31;
+            for (let wi = -5; wi <= 5; wi++) {
+              const w = wi / 5;
+              const curl = 0.025 * w * w;
+              const p = [
+                base[0] + d[0] * L * t + side[0] * W * Math.sin(Math.PI * t) * w + n[0] * curl,
+                base[1] + d[1] * L * t - 0.10 * t * t + n[1] * curl,
+                base[2] + d[2] * L * t + side[2] * W * Math.sin(Math.PI * t) * w + n[2] * curl,
+              ];
+              const rib = wi === 0 ? -0.25 : 0.0;
+              pts.push([p[0], p[1], p[2], n[0], n[1], n[2], GREENS, rib, true, null]);
+            }
+          }
+        }
+
+        const y0 = -0.20, y1 = 0.30, r0 = 0.06, r1 = 0.36;
+        const k = (r1 - r0) / (y1 - y0);
+        const rings = 50;
+        for (let i = 0; i < rings; i++) {
+          const t = i / (rings - 1);
+          const r = r0 + (r1 - r0) * t;
+          const count = Math.max(8, Math.floor(170 * r));
+          for (let j = 0; j < count; j++) {
+            const ph = ((j + rnd.random()) / count) * 2 * Math.PI;
+            const c = Math.cos(ph);
+            const s = Math.sin(ph);
+            let y = y0 + (y1 - y0) * t;
+            if (t > 0.9) {
+              y += 0.03 * Math.sin(9 * ph);
+            }
+            const fold = 0.3 * (Math.abs(Math.sin(5 * ph)) - 0.6);
+            const nn = norm([c, -k, s]);
+            pts.push([r * c, y, r * s, nn[0], nn[1], nn[2], PAPER, fold, false, null]);
+          }
+        }
+
+        for (let i = 0; i < 7; i++) {
+          const a = (i / 7) * 2 * Math.PI;
+          const sx = 0.025 * Math.cos(a);
+          const sz = 0.025 * Math.sin(a);
+          for (let j = 0; j < 40; j++) {
+            const t = j / 39;
+            pts.push([
+              sx * (1 + 1.2 * t),
+              -0.20 - 0.30 * t,
+              sz * (1 + 1.2 * t),
+              Math.cos(a),
+              0.0,
+              Math.sin(a),
+              GREENS,
+              -0.1,
+              true,
+              null,
+            ]);
+          }
+        }
+
+        const by = -0.12;
+        const br = r0 + k * (by - y0) + 0.01;
+        for (let j = 0; j < 90; j++) {
+          const ph = (j / 90) * 2 * Math.PI;
+          for (const dy of [-0.012, 0.0, 0.012]) {
+            pts.push([
+              br * Math.cos(ph),
+              by + dy,
+              br * Math.sin(ph),
+              Math.cos(ph),
+              0.0,
+              Math.sin(ph),
+              RIBBON,
+              0.0,
+              false,
+              null,
+            ]);
+          }
+        }
+
+        const knot = [0.0, by, br + 0.01];
+        for (const side of [-1, 1]) {
+          for (let j = 0; j < 70; j++) {
+            const a = (j / 70) * 2 * Math.PI;
+            const lx = side * (0.07 + 0.07 * Math.cos(a));
+            const ly = 0.04 * Math.sin(a) + (0.02 * (0.07 + 0.07 * Math.cos(a))) / 0.14;
+            for (const fill of [1.0, 0.7]) {
+              pts.push([
+                knot[0] + lx * fill,
+                knot[1] + ly * fill,
+                knot[2] + 0.01,
+                side * 0.3,
+                0.2,
+                0.93,
+                RIBBON,
+                0.1,
+                true,
+                null,
+              ]);
+            }
+          }
+          for (let j = 0; j < 30; j++) {
+            const t = j / 29;
+            pts.push([
+              knot[0] + side * 0.06 * t,
+              knot[1] - 0.15 * t,
+              knot[2] + 0.015,
+              side * 0.2,
+              0.0,
+              0.98,
+              RIBBON,
+              -0.05 + 0.05 * Math.sin(t * 9),
+              true,
+              null,
+            ]);
+          }
+        }
+
+        for (const dx of [-0.01, 0.0, 0.01]) {
+          pts.push([dx, by, knot[2] + 0.02, 0, 0, 1, RIBBON, 0.2, true, "@"]);
+        }
+
+        const babies = [];
+        for (let i = 0; i < 90; i++) {
+          const a = rnd.random() * 2 * Math.PI;
+          const el = rnd.uniform(0.3, 1.4);
+          const rr = rnd.uniform(0.40, 0.58);
+          babies.push([
+            rr * Math.cos(a) * Math.cos(el),
+            C[1] + rr * Math.sin(el),
+            rr * Math.sin(a) * Math.cos(el),
+            rnd.uniform(0, 6.28),
+          ]);
+        }
+
+        const sparkles = [];
+        for (let i = 0; i < 30; i++) {
+          const a = rnd.random() * 2 * Math.PI;
+          const rr = rnd.uniform(0.75, 0.95);
+          sparkles.push([
+            rr * Math.cos(a),
+            rnd.uniform(-0.3, 1.0),
+            rr * Math.sin(a),
+            rnd.uniform(0, 6.28),
+            rnd.uniform(1.5, 4.0),
+          ]);
+        }
+
+        return { pts, flowers, babies, sparkles };
+      }
+
+      const randRange = (lo, hi) => lo + (hi - lo) * Math.random();
+      const randChoice = (arr) => arr[Math.floor(Math.random() * arr.length)];
+
+      function updateHearts(hearts, dt) {
+        while (hearts.length < NUM_HEARTS) {
+          hearts.push([
+            Math.random(),
+            1.0 + Math.random(),
+            randRange(0.03, 0.08),
+            randRange(0, 6.28),
+            randChoice(HEART_COLORS),
+          ]);
+        }
+        for (let i = 0; i < hearts.length; i++) {
+          const h = hearts[i];
+          h[1] -= h[2] * dt;
+          if (h[1] < 0) {
+            h[0] = Math.random();
+            h[1] = 1.0;
+            h[4] = randChoice(HEART_COLORS);
+          }
+        }
+      }
+
+      function escapeHtml(ch) {
+        if (ch === "&") return "&amp;";
+        if (ch === "<") return "&lt;";
+        if (ch === ">") return "&gt;";
+        return ch;
+      }
+
+      let bufCols = 0;
+      let bufRows = 0;
+      let chars = [];
+      let colors = [];
+      let zbuf = new Float64Array(0);
+
+      function ensureBuffers(cols, rows) {
+        if (cols === bufCols && rows === bufRows) return;
+        bufCols = cols;
+        bufRows = rows;
+        const total = cols * rows;
+        chars = new Array(total);
+        colors = new Int32Array(total);
+        zbuf = new Float64Array(total);
+      }
+
+      function render(scene, t, cols, rows, hearts) {
+        ensureBuffers(cols, rows);
+        chars.fill(" ");
+        colors.fill(0);
+        zbuf.fill(-1e9);
+
+        const viewRows = rows - 2;
+        const scale = Math.max(1.0, Math.min((viewRows - 2) / 1.45, (cols - 2) / 2.7));
+        const sxScale = scale * 2.0;
+        const cx = cols / 2;
+        const cy = 1 + 0.78 * scale;
+
+        const ang = t * SPIN_SPEED;
+        const ca = Math.cos(ang);
+        const sa = Math.sin(ang);
+        const ct = Math.cos(TILT);
+        const st = Math.sin(TILT);
+
+        const plot = (col, row, z, ch, color) => {
+          if (row >= 0 && row < viewRows && col >= 0 && col < cols) {
+            const idx = row * cols + col;
+            if (z > zbuf[idx]) {
+              zbuf[idx] = z;
+              chars[idx] = ch;
+              colors[idx] = color;
+            }
+          }
+        };
+
+        for (let i = 0; i < hearts.length; i++) {
+          const [x, y, , phase, color] = hearts[i];
+          const col = (((Math.floor((x + 0.015 * Math.sin(t * 1.2 + phase)) * cols)) % cols) + cols) % cols;
+          plot(col, Math.floor(y * viewRows), -50, "♥", color);
+        }
+
+        const { pts, flowers, babies, sparkles } = scene;
+        for (let i = 0; i < pts.length; i++) {
+          const [x, y, z, nx, ny, nz, pal, tone, twoSided, override] = pts[i];
+          const xr = x * ca - z * sa;
+          const zr = x * sa + z * ca;
+          const yp = y - PIVOT_Y;
+          const yt = yp * ct - zr * st;
+          const zt = yp * st + zr * ct;
+          const f = CAM_DIST / (CAM_DIST - zt);
+          const col = Math.floor(cx + xr * f * sxScale);
+          const row = Math.floor(cy - yt * f * scale);
+
+          const nxr = nx * ca - nz * sa;
+          const nzr = nx * sa + nz * ca;
+          const nyt = ny * ct - nzr * st;
+          const nzt = ny * st + nzr * ct;
+          let dot = nxr * LX + nyt * LY + nzt * LZ;
+          if (twoSided && dot < 0) {
+            dot = -dot * 0.55;
+          }
+          let b = 0.25 + 0.75 * Math.max(0.0, dot) + tone;
+          b = Math.min(0.999, Math.max(0.0, b));
+
+          let ch;
+          if (override === "P") {
+            ch = PETAL_SHADE[Math.floor(b * PETAL_SHADE.length)];
+          } else {
+            ch = override || SHADE[Math.floor(b * SHADE.length)];
+          }
+          plot(col, row, zt, ch, pal[Math.floor(b * pal.length)]);
+        }
+
+        for (let i = 0; i < flowers.length; i++) {
+          const [pos, pal, R] = flowers[i];
+          const [x, y, z] = pos;
+          const xr = x * ca - z * sa;
+          const zr = x * sa + z * ca;
+          const yp = y - PIVOT_Y;
+          const yt = yp * ct - zr * st;
+          const zt = yp * st + zr * ct;
+          const f = CAM_DIST / (CAM_DIST - zt);
+          const fx = cx + xr * f * sxScale;
+          const fy = cy - yt * f * scale;
+
+          const rx = R * f * sxScale;
+          const ry = R * f * scale;
+          const dim = -0.4 * (1 - Math.min(1.0, Math.max(0.0, (zt + 0.6) / 1.2)));
+
+          const rMin = Math.floor(fy - ry) - 1;
+          const rMax = Math.floor(fy + ry) + 2;
+          const cMin = Math.floor(fx - rx) - 1;
+          const cMax = Math.floor(fx + rx) + 2;
+
+          for (let row = rMin; row < rMax; row++) {
+            const dy = (row + 0.5 - fy) / ry;
+            for (let col = cMin; col < cMax; col++) {
+              const dx = (col + 0.5 - fx) / rx;
+              const v = (1 - dy) / 2;
+              if (v < 0 || v > 1) continue;
+              const hw = 0.62 * Math.sin(Math.PI * 0.5 * Math.min(1.0, v * 1.5 + 0.05));
+              if (hw <= 0 || abs(dx) > hw) continue;
+              const xn = dx / hw;
+              if (v > 0.72 + 0.28 * Math.pow(Math.cos(1.5 * Math.PI * xn), 2)) continue;
+              const seam = Math.abs(Math.abs(xn) - 0.33) < 0.12 && v > 0.3 ? -0.25 : 0.0;
+              let b = 0.55 - 0.3 * xn + 0.1 * v + seam + dim;
+              b = Math.min(0.999, Math.max(0.0, b));
+              plot(
+                col,
+                row,
+                zt + 0.03,
+                PETAL_SHADE[Math.floor(b * PETAL_SHADE.length)],
+                pal[Math.floor(b * pal.length)]
+              );
+            }
+          }
+        }
+
+        for (let i = 0; i < babies.length; i++) {
+          const [x, y, z, phase] = babies[i];
+          const xr = x * ca - z * sa;
+          const zr = x * sa + z * ca;
+          const yp = y - PIVOT_Y;
+          const yt = yp * ct - zr * st;
+          const zt = yp * st + zr * ct;
+          const f = CAM_DIST / (CAM_DIST - zt);
+          const col = Math.floor(cx + xr * f * sxScale);
+          const row = Math.floor(cy - yt * f * scale);
+          const star = Math.sin(t * 2 + phase) > 0.6;
+          plot(col, row, zt + 0.02, star ? "*" : "·", star ? 231 : 255);
+        }
+
+        for (let i = 0; i < sparkles.length; i++) {
+          const [x, y, z, phase, speed] = sparkles[i];
+          const xr = x * ca - z * sa;
+          const zr = x * sa + z * ca;
+          const yp = y - PIVOT_Y;
+          const yt = yp * ct - zr * st;
+          const zt = yp * st + zr * ct;
+          const f = CAM_DIST / (CAM_DIST - zt);
+          const col = Math.floor(cx + xr * f * sxScale);
+          const row = Math.floor(cy - yt * f * scale);
+          const tw = Math.sin(t * speed + phase);
+          if (tw > 0.85) {
+            plot(col, row, zt, "*", 231);
+          } else if (tw > 0.4) {
+            plot(col, row, zt, "+", 225);
+          } else if (tw > 0.0) {
+            plot(col, row, zt, "·", 218);
+          }
+        }
+
+        const mrow = rows - 2;
+        const start = Math.max(0, Math.floor((cols - MESSAGE.length) / 2));
+        const shift = Math.floor(t * 6);
+        for (let i = 0; i < MESSAGE.length; i++) {
+          if (start + i < cols) {
+            const idx = mrow * cols + (start + i);
+            chars[idx] = MESSAGE[i];
+            colors[idx] = MSG_COLORS[(i + shift) % MSG_COLORS.length];
+          }
+        }
+
+        const lines = new Array(rows);
+        for (let r = 0; r < rows; r++) {
+          const rowOff = r * cols;
+          let last = -1;
+          let spanOpen = false;
+          let line = "";
+          for (let c = 0; c < cols; c++) {
+            const ch = chars[rowOff + c];
+            const colCode = colors[rowOff + c];
+            if (ch !== " " && colCode !== last) {
+              if (spanOpen) line += "</span>";
+              last = colCode;
+              line += `<span style="color:${PALETTE_HEX[colCode]}">`;
+              spanOpen = true;
+            }
+            line += escapeHtml(ch);
+          }
+          if (spanOpen) line += "</span>";
+          lines[r] = line;
+        }
+        return lines.join("\n");
+      }
+
+      const abs = Math.abs;
+      const screenEl = document.getElementById("screen");
+      const probeEl = document.getElementById("probe");
+      let cols = 80;
+      let rows = 30;
+
+      function measureGrid() {
+        const rect = probeEl.getBoundingClientRect();
+        const charW = rect.width / 10 || 8;
+        const charH = rect.height || 14;
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        cols = Math.max(20, Math.floor(vw / charW) - 1);
+        rows = Math.max(12, Math.floor(vh / charH) - 1);
+      }
+
+      measureGrid();
+      window.addEventListener("resize", measureGrid);
+
+      const scene = buildScene();
+      const hearts = [];
+      const startTime = performance.now();
+      let lastTime = startTime;
+      let lastRender = 0;
+      const frameInterval = 1000 / FPS;
+
+      function tick(now) {
+        requestAnimationFrame(tick);
+        if (now - lastRender < frameInterval) return;
+        const dt = Math.min(0.1, (now - lastTime) / 1000);
+        lastTime = now;
+        lastRender = now;
+        updateHearts(hearts, dt);
+        screenEl.innerHTML = render(scene, (now - startTime) / 1000, cols, rows, hearts);
+      }
+
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>
