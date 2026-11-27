@@ -53,7 +53,9 @@
       const TILT = 0.30;
       const CAM_DIST = 4.0;
       const params = new URLSearchParams(window.location.search);
-      const MESSAGE = params.get("msg") ?? "for you Mia";
+      const INLINE_MESSAGE = "__MSG__";
+      const DEFAULT_MESSAGE = INLINE_MESSAGE === "__" + "MSG__" ? "" : INLINE_MESSAGE;
+      const MESSAGE = params.get("msg") ?? DEFAULT_MESSAGE;
       const NUM_HEARTS = 18;
 
       const WHITE = [244, 248, 251, 254, 255, 231];
