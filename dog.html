@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Ascii Puppy</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #screen {
+      margin: 0;
+      padding: 0;
+      color: #fff;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      font-size: clamp(8px, 1.5vmin, 14px);
+      line-height: 1.15;
+      letter-spacing: 0;
+      white-space: pre;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #probe {
+      position: absolute;
+      visibility: hidden;
+      pointer-events: none;
+      white-space: pre;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      font-size: clamp(8px, 1.5vmin, 14px);
+      line-height: 1.15;
+      letter-spacing: 0;
+    }
+  </style>
+</head>
+<body>
+  <pre id="screen" aria-label="Spinning 3D ASCII sitting puppy"></pre>
+  <span id="probe" aria-hidden="true">MMMMMMMMMM</span>
+  <script>
+    (() => {
+      const FPS = 24;
+      const SPIN_SPEED = 0.6;
+      const TILT = 0.22;
+      const CAM_DIST = 4.0;
+      const params = new URLSearchParams(window.location.search);
+      const MESSAGE = params.get("msg") ?? "for you Mia";
+      const NUM_HEARTS = 18;
+
+      const FUR = [94, 130, 136, 172, 178, 214, 221, 222];
+      const FUR_DARK = [52, 58, 94, 130, 136, 172];
+      const BELLY = [180, 187, 223, 229, 230, 231];
+      const NOSE = [233, 234, 236, 238, 242];
+      const TONGUE = [161, 168, 204, 205, 211, 218];
+      const COLLAR = [88, 124, 160, 196, 203];
+      const TAG = [178, 214, 220, 226, 229];
+      const EYE_SHINE = [255, 231];
+      const HEART_COLORS = [161, 197, 204, 205, 211, 218];
+      const MSG_COLORS = [161, 168, 205, 211, 218, 225, 218, 211, 205, 168];
+
+      const SHADE = ".:-=+*%@";
+      const PIVOT_Y = 0.0;
+
+      const _L = [-0.45, 0.6, 0.66];
+      const _n = Math.sqrt(_L[0] * _L[0] + _L[1] * _L[1] + _L[2] * _L[2]);
+      const LX = _L[0] / _n;
+      const LY = _L[1] / _n;
+      const LZ = _L[2] / _n;
+
+      // Build xterm-256 palette hex strings
+      const PALETTE_HEX = new Array(256);
+      (() => {
+        const base16 = [
+          "#000000", "#800000", "#008000", "#808000",
+          "#000080", "#800080", "#008080", "#c0c0c0",
+          "#808080", "#ff0000", "#00ff00", "#ffff00",
+          "#0000ff", "#ff00ff", "#00ffff", "#ffffff",
+        ];
+        for (let i = 0; i < 16; i++) {
+          PALETTE_HEX[i] = base16[i];
+        }
+        const levels = [0, 95, 135, 175, 215, 255];
+        const toHex = (v) => v.toString(16).padStart(2, "0");
+        for (let i = 16; i < 232; i++) {
+          const idx = i - 16;
+          const r = levels[Math.floor(idx / 36) % 6];
+          const g = levels[Math.floor(idx / 6) % 6];
+          const b = levels[idx % 6];
+          PALETTE_HEX[i] = `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+        }
+        for (let i = 232; i < 256; i++) {
+          const v = 8 + (i - 232) * 10;
+          const h = toHex(v);
+          PALETTE_HEX[i] = `#${h}${h}${h}`;
+        }
+      })();
+
+      function createRng(seed) {
+        let a = seed >>> 0;
+        const next = () => {
+          a |= 0;
+          a = (a + 0x6d2b79f5) | 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+        return {
+          random: next,
+          uniform: (lo, hi) => lo + (hi - lo) * next(),
+        };
+      }
+
+      function norm(v) {
+        const m = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) || 1.0;
+        return [v[0] / m, v[1] / m, v[2] / m];
+      }
+
+      function rotXZ(v, rx, rz) {
+        let [x, y, z] = v;
+        if (rx !== 0) {
+          const cx = Math.cos(rx), sx = Math.sin(rx);
+          const y1 = y * cx - z * sx;
+          const z1 = y * sx + z * cx;
+          y = y1;
+          z = z1;
+        }
+        if (rz !== 0) {
+          const cz = Math.cos(rz), sz = Math.sin(rz);
+          const x1 = x * cz - y * sz;
+          const y1 = x * sz + y * cz;
+          x = x1;
+          y = y1;
+        }
+        return [x, y, z];
+      }
+
+      function addEllipsoid(pts, center, radii, pal, opts = {}) {
+        const {
+          rx = 0,
+          rz = 0,
+          tone = 0.0,
+          override = null,
+          uSteps = 32,
+          vSteps = 22,
+          twoSided = false,
+        } = opts;
+        const [cx, cy, cz] = center;
+        const [ax, ay, az] = radii;
+        for (let vi = 0; vi < vSteps; vi++) {
+          const phi = ((vi + 0.5) / vSteps) * Math.PI - Math.PI / 2;
+          const cp = Math.cos(phi);
+          const sp = Math.sin(phi);
+          const cols = Math.max(6, Math.round(uSteps * cp));
+          for (let ui = 0; ui < cols; ui++) {
+            const theta = (ui / cols) * 2 * Math.PI;
+            const ct = Math.cos(theta);
+            const st = Math.sin(theta);
+
+            const lx = ax * cp * ct;
+            const ly = ay * sp;
+            const lz = az * cp * st;
+
+            const ln = norm([(cp * ct) / ax, sp / ay, (cp * st) / az]);
+            const [px, py, pz] = rotXZ([lx, ly, lz], rx, rz);
+            const [nx, ny, nz] = rotXZ(ln, rx, rz);
+
+            pts.push([cx + px, cy + py, cz + pz, nx, ny, nz, pal, tone, twoSided, override]);
+          }
+        }
+      }
+
+      function addTaperedTube(pts, p0, p1, r0, r1, pal, opts = {}) {
+        const { lenSteps = 24, radSteps = 18, tone = 0.0, override = null } = opts;
+        const dx = p1[0] - p0[0];
+        const dy = p1[1] - p0[1];
+        const dz = p1[2] - p0[2];
+        const axis = norm([dx, dy, dz]);
+        const helper = Math.abs(axis[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+        const u = norm([
+          helper[1] * axis[2] - helper[2] * axis[1],
+          helper[2] * axis[0] - helper[0] * axis[2],
+          helper[0] * axis[1] - helper[1] * axis[0],
+        ]);
+        const v = [
+          axis[1] * u[2] - axis[2] * u[1],
+          axis[2] * u[0] - axis[0] * u[2],
+          axis[0] * u[1] - axis[1] * u[0],
+        ];
+        for (let li = 0; li < lenSteps; li++) {
+          const t = li / (lenSteps - 1);
+          const r = r0 + (r1 - r0) * t;
+          const bx = p0[0] + dx * t;
+          const by = p0[1] + dy * t;
+          const bz = p0[2] + dz * t;
+          for (let ri = 0; ri < radSteps; ri++) {
+            const a = (ri / radSteps) * 2 * Math.PI;
+            const ca = Math.cos(a), sa = Math.sin(a);
+            const nx = u[0] * ca + v[0] * sa;
+            const ny = u[1] * ca + v[1] * sa;
+            const nz = u[2] * ca + v[2] * sa;
+            pts.push([bx + nx * r, by + ny * r, bz + nz * r, nx, ny, nz, pal, tone, false, override]);
+          }
+        }
+      }
+
+      function addTorus(pts, center, majorR, minorR, pal, opts = {}) {
+        const { uSteps = 44, vSteps = 10, rx = 0, tone = 0.0, override = null } = opts;
+        const [cx, cy, cz] = center;
+        for (let ui = 0; ui < uSteps; ui++) {
+          const u = (ui / uSteps) * 2 * Math.PI;
+          const cu = Math.cos(u), su = Math.sin(u);
+          for (let vi = 0; vi < vSteps; vi++) {
+            const v = (vi / vSteps) * 2 * Math.PI;
+            const cv = Math.cos(v), sv = Math.sin(v);
+            const lx = (majorR + minorR * cv) * cu;
+            const ly = minorR * sv;
+            const lz = (majorR + minorR * cv) * su;
+            const ln = [cv * cu, sv, cv * su];
+            const [px, py, pz] = rotXZ([lx, ly, lz], rx, 0);
+            const [nx, ny, nz] = rotXZ(ln, rx, 0);
+            pts.push([cx + px, cy + py, cz + pz, nx, ny, nz, pal, tone, false, override]);
+          }
+        }
+      }
+
+      function buildScene() {
+        const rnd = createRng(42);
+        const pts = [];
+        const tailPts = [];
+
+        // Sitting torso tilted gently back
+        addEllipsoid(pts, [0.0, -0.10, -0.05], [0.22, 0.28, 0.22], FUR, {
+          rx: 0.18,
+          uSteps: 40,
+          vSteps: 28,
+        });
+
+        // Creamy chest / belly patch
+        addEllipsoid(pts, [0.0, -0.06, 0.14], [0.14, 0.21, 0.08], BELLY, {
+          rx: 0.18,
+          tone: 0.05,
+          uSteps: 28,
+          vSteps: 20,
+        });
+
+        // Head
+        addEllipsoid(pts, [0.0, 0.34, 0.08], [0.23, 0.21, 0.22], FUR, {
+          uSteps: 42,
+          vSteps: 28,
+        });
+
+        // Creamy snout / muzzle
+        addEllipsoid(pts, [0.0, 0.27, 0.30], [0.115, 0.085, 0.12], BELLY, {
+          tone: 0.05,
+          uSteps: 26,
+          vSteps: 18,
+        });
+
+        // Dark nose
+        addEllipsoid(pts, [0.0, 0.305, 0.415], [0.045, 0.032, 0.03], NOSE, {
+          tone: -0.1,
+          override: "@",
+          uSteps: 16,
+          vSteps: 12,
+        });
+
+        // Happy pink tongue
+        addEllipsoid(pts, [0.0, 0.195, 0.355], [0.042, 0.058, 0.025], TONGUE, {
+          rx: 0.28,
+          tone: 0.08,
+          uSteps: 18,
+          vSteps: 14,
+          twoSided: true,
+        });
+
+        // Glossy dark eyes + bright highlight dots + creamy eyebrows
+        for (const side of [-1, 1]) {
+          addEllipsoid(pts, [side * 0.105, 0.39, 0.285], [0.038, 0.044, 0.032], NOSE, {
+            tone: -0.15,
+            override: "@",
+            uSteps: 14,
+            vSteps: 10,
+          });
+          pts.push([
+            side * 0.115, 0.405, 0.318,
+            0.0, 0.3, 0.95,
+            EYE_SHINE, 0.3, false, "*",
+          ]);
+          addEllipsoid(pts, [side * 0.10, 0.46, 0.27], [0.045, 0.022, 0.024], BELLY, {
+            tone: 0.05,
+            uSteps: 12,
+            vSteps: 8,
+          });
+        }
+
+        // Floppy dark-fur ears
+        for (const side of [-1, 1]) {
+          addEllipsoid(pts, [side * 0.25, 0.28, 0.04], [0.075, 0.165, 0.095], FUR_DARK, {
+            rx: 0.1,
+            rz: side * 0.26,
+            tone: -0.05,
+            uSteps: 26,
+            vSteps: 22,
+            twoSided: true,
+          });
+        }
+
+        // Red collar + gold tag
+        addTorus(pts, [0.0, 0.12, 0.04], 0.185, 0.032, COLLAR, {
+          rx: 0.12,
+          tone: 0.05,
+          uSteps: 44,
+          vSteps: 10,
+        });
+        addEllipsoid(pts, [0.0, 0.05, 0.24], [0.042, 0.046, 0.018], TAG, {
+          tone: 0.15,
+          override: "@",
+          uSteps: 14,
+          vSteps: 10,
+        });
+
+        // Front legs & creamy front paws
+        for (const side of [-1, 1]) {
+          addTaperedTube(
+            pts,
+            [side * 0.11, -0.06, 0.11],
+            [side * 0.11, -0.37, 0.16],
+            0.065,
+            0.055,
+            FUR,
+            { lenSteps: 20, radSteps: 18 }
+          );
+          addEllipsoid(pts, [side * 0.11, -0.39, 0.20], [0.068, 0.045, 0.088], BELLY, {
+            tone: 0.04,
+            uSteps: 20,
+            vSteps: 14,
+          });
+        }
+
+        // Sitting back haunches & creamy back paws
+        for (const side of [-1, 1]) {
+          addEllipsoid(pts, [side * 0.20, -0.25, -0.09], [0.095, 0.145, 0.14], FUR, {
+            rx: -0.15,
+            rz: -side * 0.15,
+            uSteps: 26,
+            vSteps: 18,
+          });
+          addEllipsoid(pts, [side * 0.22, -0.39, 0.02], [0.068, 0.042, 0.092], BELLY, {
+            tone: 0.04,
+            uSteps: 20,
+            vSteps: 14,
+          });
+        }
+
+        // Curved tail (stored relative to tailBase so it can wag smoothly)
+        const tailBase = [0.0, -0.30, -0.24];
+        const tailSegs = 28;
+        const radSteps = 14;
+        for (let i = 0; i < tailSegs; i++) {
+          const t = i / (tailSegs - 1);
+          const lx = 0.0;
+          const ly = 0.27 * Math.sin(t * Math.PI * 0.62);
+          const lz = -0.24 * t - 0.04 * Math.sin(t * Math.PI);
+          const r = 0.052 * (1 - 0.45 * t);
+          const pal = t > 0.72 ? BELLY : FUR_DARK;
+          for (let ri = 0; ri < radSteps; ri++) {
+            const a = (ri / radSteps) * 2 * Math.PI;
+            const ca = Math.cos(a), sa = Math.sin(a);
+            tailPts.push([
+              lx + ca * r,
+              ly + sa * r * 0.65,
+              lz + sa * r * 0.65,
+              ca,
+              sa * 0.7,
+              -0.3,
+              pal,
+              0.0,
+              false,
+              null,
+            ]);
+          }
+        }
+
+        const sparkles = [];
+        for (let i = 0; i < 30; i++) {
+          const a = rnd.random() * 2 * Math.PI;
+          const rr = rnd.uniform(0.65, 0.90);
+          sparkles.push([
+            rr * Math.cos(a),
+            rnd.uniform(-0.38, 0.72),
+            rr * Math.sin(a),
+            rnd.uniform(0, 6.28),
+            rnd.uniform(1.5, 4.0),
+          ]);
+        }
+
+        return { pts, tailPts, tailBase, sparkles };
+      }
+
+      const randRange = (lo, hi) => lo + (hi - lo) * Math.random();
+      const randChoice = (arr) => arr[Math.floor(Math.random() * arr.length)];
+
+      function updateHearts(hearts, dt) {
+        while (hearts.length < NUM_HEARTS) {
+          hearts.push([
+            Math.random(),
+            1.0 + Math.random(),
+            randRange(0.03, 0.08),
+            randRange(0, 6.28),
+            randChoice(HEART_COLORS),
+          ]);
+        }
+        for (let i = 0; i < hearts.length; i++) {
+          const h = hearts[i];
+          h[1] -= h[2] * dt;
+          if (h[1] < 0) {
+            h[0] = Math.random();
+            h[1] = 1.0;
+            h[4] = randChoice(HEART_COLORS);
+          }
+        }
+      }
+
+      function escapeHtml(ch) {
+        if (ch === "&") return "&amp;";
+        if (ch === "<") return "&lt;";
+        if (ch === ">") return "&gt;";
+        return ch;
+      }
+
+      let bufCols = 0;
+      let bufRows = 0;
+      let chars = [];
+      let colors = [];
+      let zbuf = new Float64Array(0);
+
+      function ensureBuffers(cols, rows) {
+        if (cols === bufCols && rows === bufRows) return;
+        bufCols = cols;
+        bufRows = rows;
+        const total = cols * rows;
+        chars = new Array(total);
+        colors = new Int32Array(total);
+        zbuf = new Float64Array(total);
+      }
+
+      function render(scene, t, cols, rows, hearts) {
+        ensureBuffers(cols, rows);
+        chars.fill(" ");
+        colors.fill(0);
+        zbuf.fill(-1e9);
+
+        const viewRows = rows - 2;
+        const scale = Math.max(1.0, Math.min((viewRows - 2) / 1.35, (cols - 2) / 2.5));
+        const sxScale = scale * 2.0;
+        const cx = cols / 2;
+        const cy = 1 + 0.56 * viewRows;
+
+        const ang = t * SPIN_SPEED;
+        const ca = Math.cos(ang);
+        const sa = Math.sin(ang);
+        const ct = Math.cos(TILT);
+        const st = Math.sin(TILT);
+
+        const plot = (col, row, z, ch, color) => {
+          if (row >= 0 && row < viewRows && col >= 0 && col < cols) {
+            const idx = row * cols + col;
+            if (z > zbuf[idx]) {
+              zbuf[idx] = z;
+              chars[idx] = ch;
+              colors[idx] = color;
+            }
+          }
+        };
+
+        const plotPoint = (x, y, z, nx, ny, nz, pal, tone, twoSided, override) => {
+          const xr = x * ca - z * sa;
+          const zr = x * sa + z * ca;
+          const yp = y - PIVOT_Y;
+          const yt = yp * ct - zr * st;
+          const zt = yp * st + zr * ct;
+          const f = CAM_DIST / (CAM_DIST - zt);
+          const col = Math.floor(cx + xr * f * sxScale);
+          const row = Math.floor(cy - yt * f * scale);
+
+          const nxr = nx * ca - nz * sa;
+          const nzr = nx * sa + nz * ca;
+          const nyt = ny * ct - nzr * st;
+          const nzt = ny * st + nzr * ct;
+          let dot = nxr * LX + nyt * LY + nzt * LZ;
+          if (twoSided && dot < 0) {
+            dot = -dot * 0.55;
+          }
+          let b = 0.25 + 0.75 * Math.max(0.0, dot) + tone;
+          b = Math.min(0.999, Math.max(0.0, b));
+
+          const ch = override || SHADE[Math.floor(b * SHADE.length)];
+          plot(col, row, zt, ch, pal[Math.floor(b * pal.length)]);
+        };
+
+        for (let i = 0; i < hearts.length; i++) {
+          const [x, y, , phase, color] = hearts[i];
+          const col = (((Math.floor((x + 0.015 * Math.sin(t * 1.2 + phase)) * cols)) % cols) + cols) % cols;
+          plot(col, Math.floor(y * viewRows), -50, "♥", color);
+        }
+
+        const { pts, tailPts, tailBase, sparkles } = scene;
+        for (let i = 0; i < pts.length; i++) {
+          const p = pts[i];
+          plotPoint(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]);
+        }
+
+        // Animate wagging tail around tailBase
+        const wag = 0.42 * Math.sin(t * 8.0);
+        const cw = Math.cos(wag);
+        const sw = Math.sin(wag);
+        const [tbx, tby, tbz] = tailBase;
+        for (let i = 0; i < tailPts.length; i++) {
+          const p = tailPts[i];
+          const rx = p[0] * cw - p[2] * sw;
+          const rz = p[0] * sw + p[2] * cw;
+          const nrx = p[3] * cw - p[5] * sw;
+          const nrz = p[3] * sw + p[5] * cw;
+          plotPoint(tbx + rx, tby + p[1], tbz + rz, nrx, p[4], nrz, p[6], p[7], p[8], p[9]);
+        }
+
+        for (let i = 0; i < sparkles.length; i++) {
+          const [x, y, z, phase, speed] = sparkles[i];
+          const xr = x * ca - z * sa;
+          const zr = x * sa + z * ca;
+          const yp = y - PIVOT_Y;
+          const yt = yp * ct - zr * st;
+          const zt = yp * st + zr * ct;
+          const f = CAM_DIST / (CAM_DIST - zt);
+          const col = Math.floor(cx + xr * f * sxScale);
+          const row = Math.floor(cy - yt * f * scale);
+          const tw = Math.sin(t * speed + phase);
+          if (tw > 0.85) {
+            plot(col, row, zt, "*", 231);
+          } else if (tw > 0.4) {
+            plot(col, row, zt, "+", 225);
+          } else if (tw > 0.0) {
+            plot(col, row, zt, "·", 218);
+          }
+        }
+
+        const mrow = rows - 2;
+        const start = Math.max(0, Math.floor((cols - MESSAGE.length) / 2));
+        const shift = Math.floor(t * 6);
+        for (let i = 0; i < MESSAGE.length; i++) {
+          if (start + i < cols) {
+            const idx = mrow * cols + (start + i);
+            chars[idx] = MESSAGE[i];
+            colors[idx] = MSG_COLORS[(i + shift) % MSG_COLORS.length];
+          }
+        }
+
+        const lines = new Array(rows);
+        for (let r = 0; r < rows; r++) {
+          const rowOff = r * cols;
+          let last = -1;
+          let spanOpen = false;
+          let line = "";
+          for (let c = 0; c < cols; c++) {
+            const ch = chars[rowOff + c];
+            const colCode = colors[rowOff + c];
+            if (ch !== " " && colCode !== last) {
+              if (spanOpen) line += "</span>";
+              last = colCode;
+              line += `<span style="color:${PALETTE_HEX[colCode]}">`;
+              spanOpen = true;
+            }
+            line += escapeHtml(ch);
+          }
+          if (spanOpen) line += "</span>";
+          lines[r] = line;
+        }
+        return lines.join("\n");
+      }
+
+      const screenEl = document.getElementById("screen");
+      const probeEl = document.getElementById("probe");
+      let cols = 80;
+      let rows = 30;
+
+      function measureGrid() {
+        const rect = probeEl.getBoundingClientRect();
+        const charW = rect.width / 10 || 8;
+        const charH = rect.height || 14;
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        cols = Math.max(20, Math.floor(vw / charW) - 1);
+        rows = Math.max(12, Math.floor(vh / charH) - 1);
+      }
+
+      measureGrid();
+      window.addEventListener("resize", measureGrid);
+
+      const scene = buildScene();
+      const hearts = [];
+      const startTime = performance.now();
+      let lastTime = startTime;
+      let lastRender = 0;
+      const frameInterval = 1000 / FPS;
+
+      function tick(now) {
+        requestAnimationFrame(tick);
+        if (now - lastRender < frameInterval) return;
+        const dt = Math.min(0.1, (now - lastTime) / 1000);
+        lastTime = now;
+        lastRender = now;
+        updateHearts(hearts, dt);
+        screenEl.innerHTML = render(scene, (now - startTime) / 1000, cols, rows, hearts);
+      }
+
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>
